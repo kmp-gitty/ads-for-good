@@ -68,9 +68,20 @@ export async function GET(req: NextRequest) {
         const client_key = queue.shift();
         if (!client_key) return;
         try {
-          const [row] = await sql<StageRow[]>`
-            SELECT * FROM chapter_reporting.refresh_full_attribution_chain(${client_key})
-          `;
+          // The orchestrator calls set_config('statement_timeout','30min')
+          // INSIDE its body, but that cannot change the timer of the statement
+          // already running, so the call was capped by the postgres role
+          // default (30min). EOS crossed 30 min on Dec 10 2026: the whole
+          // chain transaction rolled back (no _snapshot_runs rows, no alert,
+          // since the Lambda is long dead by then) and the watermark never
+          // advanced, so each night's affected set was bigger than the last.
+          // SET LOCAL before the call is the only place the cap can be raised.
+          const [row] = await sql.begin(async (tx) => {
+            await tx`SET LOCAL statement_timeout = '90min'`;
+            return tx<StageRow[]>`
+              SELECT * FROM chapter_reporting.refresh_full_attribution_chain(${client_key})
+            `;
+          });
           summary.push(row);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);

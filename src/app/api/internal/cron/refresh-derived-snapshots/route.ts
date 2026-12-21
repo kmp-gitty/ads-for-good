@@ -180,12 +180,14 @@ const DASHBOARD_RPC_SNAPSHOTS = [
 ];
 
 // Global (non per-client) snapshot loaders.
-// NOTE: refresh_attribution_tables hardcodes boundary_event_name='purchase'
-// so Not So Cavalier (appointment_booked) will be empty until the loader
-// is generalized — tracked as a backlog item.
+// refresh_attribution_tables reads each client's boundary event via
+// chapter_config.boundary_event() (generalized June 14, 2026).
 const GLOBAL_SNAPSHOTS = [
   {
     snapshot: "attribution_tables (linear_chapter + channel_final)",
+    label: "refresh_attribution_tables",
+    // One run row covers both tables: the function writes them in one transaction.
+    target_table: "chapter_reporting.attribution_linear_chapter_v1+purchase_channel_final_v1",
     sql: "SELECT sum(rows_written) AS rows FROM chapter_reporting.refresh_attribution_tables()",
   },
 ];
@@ -216,6 +218,46 @@ export async function GET(req: NextRequest) {
 
   try {
     await sql`SET statement_timeout = '10min'`;
+
+    // Global snapshot loaders — run FIRST. They read only the canonical v1/v2
+    // snapshots (refreshed by the 03:30 chain), nothing this route builds, and
+    // take ~1s. They used to run LAST, so whenever the per-client loops ate
+    // the 800s budget (the location-axis incrementality RPC alone hit its
+    // 10-min statement_timeout nightly from Nov 2 to Dec 21, 2026) Vercel
+    // killed the Lambda first and these never ran, silently.
+    // Each run is logged to _snapshot_runs: a killed Lambda leaves a
+    // 'running' row that the stuck-runs monitor alerts on within the hour.
+    for (const snap of GLOBAL_SNAPSHOTS) {
+      const start = Date.now();
+      const [{ run_id }] = await sql<{ run_id: string }[]>`
+        INSERT INTO chapter_reporting._snapshot_runs (label, target_table, snapshot_ts_hi, started_at, status)
+        VALUES (${snap.label}, ${snap.target_table}, clock_timestamp(), clock_timestamp(), 'running')
+        RETURNING run_id
+      `;
+      try {
+        const result = await sql.unsafe(snap.sql);
+        const rows = Number((result[0] as { rows?: number })?.rows ?? 0);
+        await sql`
+          UPDATE chapter_reporting._snapshot_runs
+          SET status = 'ok', finished_at = clock_timestamp(), row_count = ${rows}
+          WHERE run_id = ${run_id}
+        `;
+        globalSnapshotResults.push({
+          snapshot: snap.snapshot,
+          ok: true,
+          refresh_ms: Date.now() - start,
+          rows,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await sql`
+          UPDATE chapter_reporting._snapshot_runs
+          SET status = 'error', finished_at = clock_timestamp(), error_message = ${message.slice(0, 2000)}
+          WHERE run_id = ${run_id}
+        `.catch(() => {});
+        globalSnapshotResults.push({ snapshot: snap.snapshot, ok: false, error: message });
+      }
+    }
 
     // Per-client snapshot refresh
     const clients = await sql<{ client_key: string }[]>`
@@ -304,25 +346,6 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Global snapshot loaders
-    for (const snap of GLOBAL_SNAPSHOTS) {
-      const start = Date.now();
-      try {
-        const result = await sql.unsafe(snap.sql);
-        globalSnapshotResults.push({
-          snapshot: snap.snapshot,
-          ok: true,
-          refresh_ms: Date.now() - start,
-          rows: Number((result[0] as { rows?: number })?.rows ?? 0),
-        });
-      } catch (err) {
-        globalSnapshotResults.push({
-          snapshot: snap.snapshot,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
   } finally {
     await sql.end({ timeout: 5 });
   }

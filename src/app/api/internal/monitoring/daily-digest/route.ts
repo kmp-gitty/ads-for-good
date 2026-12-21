@@ -247,10 +247,14 @@ async function checkAttributionChainStaleness(): Promise<ChainStaleness[]> {
   const { data: runs, error: runsErr } = await chapterSchemas
     .reporting(supabase)
     .from("_snapshot_runs")
-    .select("client_key, target_table, snapshot_ts_hi")
+    // finished_at, not snapshot_ts_hi: snapshot_ts_hi is each loader's query
+    // ceiling, and refresh_chapter_purchase_summary_snapshot sets it to
+    // now() + 1 day — a negative gap that could never read stale. "When did
+    // this stage last finish OK" is the question, and finished_at answers it.
+    .select("client_key, target_table, finished_at")
     .eq("status", "ok")
     .in("target_table", ATTRIBUTION_CHAIN_STAGES as unknown as string[])
-    .order("snapshot_ts_hi", { ascending: false });
+    .order("finished_at", { ascending: false });
 
   if (runsErr) {
     console.error("[daily-digest] chain staleness query failed:", runsErr);
@@ -260,9 +264,9 @@ async function checkAttributionChainStaleness(): Promise<ChainStaleness[]> {
   // Build map of (client_key, target_table) → most recent snapshot_ts_hi.
   // Rows are pre-sorted DESC so first-seen wins.
   const latest = new Map<string, string>();
-  for (const r of (runs ?? []) as Array<{ client_key: string; target_table: string; snapshot_ts_hi: string }>) {
+  for (const r of (runs ?? []) as Array<{ client_key: string; target_table: string; finished_at: string }>) {
     const key = `${r.client_key}::${r.target_table}`;
-    if (!latest.has(key)) latest.set(key, r.snapshot_ts_hi);
+    if (!latest.has(key)) latest.set(key, r.finished_at);
   }
 
   const now = Date.now();
@@ -288,6 +292,15 @@ async function checkAttributionChainStaleness(): Promise<ChainStaleness[]> {
   return results;
 }
 
+// Staleness line prefix + age. Days past 48h so a multi-week gap reads as
+// weeks, and 🚨 past 72h so it does not sit at the same weight as a 25h blip.
+function staleTag(hours: number): string {
+  return hours >= 72 ? "🚨" : "⚠";
+}
+function fmtAge(hours: number): string {
+  return hours >= 48 ? `${(hours / 24).toFixed(1)} days` : `${hours.toFixed(1)}h`;
+}
+
 // Shorten stage table name for readability in the digest message.
 function shortStage(stage: string): string {
   if (stage.endsWith("lifecycle_chapters_snapshot")) return "lifecycle";
@@ -306,6 +319,50 @@ type RedirectHostCoverage = {
   host_count: number;
   missing: string[];
 };
+
+// Per-client dashboard RPC snapshots built by refresh-derived-snapshots
+// (04:25 UTC). They upsert one row per (client, variant) and stamp built_at;
+// a row whose built_at is old means the cron died before reaching it. Until
+// Dec 21 2026 nothing watched these: the EOS location-axis RPC hit its 10-min
+// timeout nightly from Nov 2 and Vercel killed the route before it reached
+// value_band / contribution / journeys, which sat weeks stale unnoticed.
+const DASHBOARD_RPC_SNAPSHOT_TABLES = [
+  "incrementality_snapshot_v1",
+  "contribution_snapshot_v1",
+  "journeys_overview_list_snapshot_v1",
+  "journeys_overview_stats_snapshot_v1",
+] as const;
+
+type RpcSnapshotStaleness = { table: string; stale_rows: number; total_rows: number; oldest_hours: number | null; error?: string };
+
+async function checkRpcSnapshotStaleness(): Promise<RpcSnapshotStaleness[]> {
+  const { data: clientRows } = await supabase
+    .schema("chapter_config")
+    .from("client_secrets")
+    .select("client_key")
+    .is("revoked_at", null);
+  const active = Array.from(new Set((clientRows ?? []).map((r) => r.client_key as string)));
+  if (active.length === 0) return [];
+  return Promise.all(
+    DASHBOARD_RPC_SNAPSHOT_TABLES.map(async (table): Promise<RpcSnapshotStaleness> => {
+      const { data, error } = await chapterSchemas
+        .reporting(supabase)
+        .from(table)
+        .select("built_at")
+        .in("client_key", active);
+      if (error) return { table, stale_rows: 0, total_rows: 0, oldest_hours: null, error: error.message };
+      const ages = ((data ?? []) as Array<{ built_at: string }>).map(
+        (r) => (Date.now() - new Date(r.built_at).getTime()) / 3_600_000,
+      );
+      return {
+        table,
+        stale_rows: ages.filter((h) => h > 30).length,
+        total_rows: ages.length,
+        oldest_hours: ages.length ? Math.max(...ages) : null,
+      };
+    }),
+  );
+}
 
 async function checkGlobalSnapshotStaleness(): Promise<GlobalSnapshotStaleness[]> {
   return Promise.all(
@@ -673,11 +730,30 @@ export async function GET(req: NextRequest) {
       if (r.last_ok_at === null) {
         lines.push(`  ❌ \`${r.client_key}\` · ${shortStage(r.stage)} — no successful run found`);
       } else {
-        lines.push(`  ⚠ \`${r.client_key}\` · ${shortStage(r.stage)} — ${r.gap_hours!.toFixed(1)}h behind`);
+        lines.push(`  ${staleTag(r.gap_hours!)} \`${r.client_key}\` · ${shortStage(r.stage)} — last OK ${fmtAge(r.gap_hours!)} ago`);
       }
     }
     if (chainProblems.length > 15) {
       lines.push(`  …and ${chainProblems.length - 15} more`);
+    }
+  }
+
+  const rpcSnaps = await checkRpcSnapshotStaleness();
+  const rpcStale = rpcSnaps.filter((r) => r.stale_rows > 0 || r.error);
+  lines.push("", "*Dashboard RPC snapshots (04:25 UTC refresh-derived-snapshots):*");
+  if (rpcSnaps.length === 0) {
+    lines.push("  ⚠ could not read client list");
+  } else if (rpcStale.length === 0) {
+    lines.push(`  ✅ all ${rpcSnaps.reduce((n, r) => n + r.total_rows, 0)} rows rebuilt within 30h`);
+  } else {
+    for (const r of rpcStale) {
+      if (r.error) {
+        lines.push(`  ❌ \`${r.table}\` — ${r.error.slice(0, 120)}`);
+      } else {
+        lines.push(
+          `  ${staleTag(r.oldest_hours ?? 0)} \`${r.table}\` — ${r.stale_rows}/${r.total_rows} rows not rebuilt in 30h (oldest ${fmtAge(r.oldest_hours ?? 0)})`,
+        );
+      }
     }
   }
 
@@ -690,7 +766,7 @@ export async function GET(req: NextRequest) {
     (r): r is Extract<GlobalSnapshotStaleness, { ok: false }> => !r.ok,
   );
 
-  lines.push("", "*Global snapshot freshness (04:00 UTC cron):*");
+  lines.push("", "*Global snapshot freshness (04:25 UTC refresh-derived-snapshots):*");
   if (staleGlobals.length === 0 && erroredGlobals.length === 0) {
     const maxGap = Math.max(
       ...globalStaleness
@@ -700,7 +776,7 @@ export async function GET(req: NextRequest) {
     lines.push(`  ✅ all ${GLOBAL_SNAPSHOTS.length} global snapshots within ${CHAIN_STALENESS_THRESHOLD_HOURS}h (max gap ${maxGap.toFixed(1)}h)`);
   } else {
     for (const r of staleGlobals) {
-      lines.push(`  ⚠ \`${r.snapshot}\` — ${r.gap_hours.toFixed(1)}h behind`);
+      lines.push(`  ${staleTag(r.gap_hours)} \`${r.snapshot}\` — last written ${fmtAge(r.gap_hours)} ago`);
     }
     for (const r of erroredGlobals) {
       lines.push(`  ❌ \`${r.snapshot}\` — ${r.error.slice(0, 120)}`);
