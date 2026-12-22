@@ -41,10 +41,25 @@ export async function GET(req: NextRequest) {
   // Pool size = CONCURRENCY so workers can actually run in parallel.
   // The orchestrator SQL function sets its own statement_timeout, so we don't
   // need a session-level SET (which wouldn't apply across pooled connections anyway).
+  // statement_timeout is set as a STARTUP parameter, not with SET / SET LOCAL.
+  //
+  // Why it must be raised at all: the orchestrator's in-body
+  // set_config('statement_timeout', ...) cannot change the timer of the
+  // statement already running, so the call inherited the postgres role's 30min
+  // default. EOS crossed 30 min on Dec 10 2026 and the whole chain rolled back
+  // every night (no run rows, no alert, watermark stuck) until Dec 21.
+  //
+  // Why NOT sql.begin + SET LOCAL (tried Dec 21, broke EOS that night): the
+  // EOS chain outlives this Lambda (600s maxDuration). As a single autocommit
+  // statement, Postgres finishes and commits it after the socket is gone.
+  // Inside an explicit transaction, the COMMIT is a separate round trip the
+  // dead Lambda never sends, so the finished work is rolled back on
+  // disconnect. The call MUST stay one autocommit statement.
   const sql = postgres(directUrl, {
     max: CONCURRENCY,
     keep_alive: 60,
     connect_timeout: 30,
+    connection: { statement_timeout: 90 * 60 * 1000 },
   });
 
   const startedAt = new Date();
@@ -68,20 +83,9 @@ export async function GET(req: NextRequest) {
         const client_key = queue.shift();
         if (!client_key) return;
         try {
-          // The orchestrator calls set_config('statement_timeout','30min')
-          // INSIDE its body, but that cannot change the timer of the statement
-          // already running, so the call was capped by the postgres role
-          // default (30min). EOS crossed 30 min on Dec 10 2026: the whole
-          // chain transaction rolled back (no _snapshot_runs rows, no alert,
-          // since the Lambda is long dead by then) and the watermark never
-          // advanced, so each night's affected set was bigger than the last.
-          // SET LOCAL before the call is the only place the cap can be raised.
-          const [row] = await sql.begin(async (tx) => {
-            await tx`SET LOCAL statement_timeout = '90min'`;
-            return tx<StageRow[]>`
-              SELECT * FROM chapter_reporting.refresh_full_attribution_chain(${client_key})
-            `;
-          });
+          const [row] = await sql<StageRow[]>`
+            SELECT * FROM chapter_reporting.refresh_full_attribution_chain(${client_key})
+          `;
           summary.push(row);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
