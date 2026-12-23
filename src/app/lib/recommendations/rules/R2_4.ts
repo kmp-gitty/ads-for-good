@@ -12,15 +12,10 @@
 // presence in converting paths combined with strong lift + efficient revenue
 // is the same actionable signal.
 
-import { createClient } from "@supabase/supabase-js";
+import { memoReportingRpc } from "../rpc-memo";
 import type { RuleEvaluator, RuleEvaluationResult } from "../types";
 import { chapterUrl } from "@/app/chapter/_lib/urls";
 
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  { auth: { persistSession: false } },
-);
 
 const LIFT_FLOOR = 0.40;
 const PRESENCE_CEIL = 0.20;
@@ -116,16 +111,8 @@ export const R2_4: RuleEvaluator = async (ctx): Promise<RuleEvaluationResult | n
   };
 };
 
-async function callRpc(rpcName: string, clientKey: string, start: Date, end: Date) {
-  const { data, error } = await supabase
-    .schema("chapter_reporting")
-    .rpc(rpcName, {
-      p_client_key: clientKey,
-      p_start_ts: start.toISOString(),
-      p_end_ts: end.toISOString(),
-    });
-  if (error || !data) return null;
-  return data as Array<Record<string, unknown>>;
+function callRpc(rpcName: string, clientKey: string, start: Date, end: Date) {
+  return memoReportingRpc(rpcName, clientKey, start, end);
 }
 
 function titleCase(s: string): string {

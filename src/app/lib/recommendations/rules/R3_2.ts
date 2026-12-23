@@ -13,6 +13,7 @@
 // care about and pick the strongest qualifying one.
 
 import { createClient } from "@supabase/supabase-js";
+import { memoReportingRpc } from "../rpc-memo";
 import type { RuleEvaluator, RuleEvaluationResult } from "../types";
 import { chapterUrl } from "@/app/chapter/_lib/urls";
 
@@ -28,14 +29,10 @@ const MIN_LAG_DAYS = 3;
 export const R3_2: RuleEvaluator = async (ctx): Promise<RuleEvaluationResult | null> => {
   // First fetch contribution_overview to enumerate active channels for the
   // window; iterate over pairs that include channels with material presence.
-  const { data: contrib, error: contribErr } = await supabase
-    .schema("chapter_reporting")
-    .rpc("contribution_overview", {
-      p_client_key: ctx.client_key,
-      p_start_ts: ctx.data_window_start.toISOString(),
-      p_end_ts: ctx.data_window_end.toISOString(),
-    });
-  if (contribErr || !contrib) return null;
+  const contrib = await memoReportingRpc(
+    "contribution_overview", ctx.client_key, ctx.data_window_start, ctx.data_window_end,
+  );
+  if (!contrib) return null;
 
   const channels = (contrib as Array<Record<string, unknown>>)
     .filter(c => Number(c.participation_rate ?? 0) >= 0.10)

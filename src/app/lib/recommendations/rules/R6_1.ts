@@ -9,15 +9,10 @@
 //   - At least 10 chapters this period
 //   - Not driven by a single anomalous day (sustained signal)
 
-import { createClient } from "@supabase/supabase-js";
+import { memoReportingRpc } from "../rpc-memo";
 import type { RuleEvaluator, RuleEvaluationResult } from "../types";
 import { chapterUrl } from "@/app/chapter/_lib/urls";
 
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  { auth: { persistSession: false } },
-);
 
 const PRIOR_CEIL = 0.05; // <5% before
 const CURRENT_FLOOR = 0.15; // ≥15% now
@@ -109,16 +104,8 @@ export const R6_1: RuleEvaluator = async (ctx): Promise<RuleEvaluationResult | n
   };
 };
 
-async function fetchContrib(client_key: string, start: Date, end: Date) {
-  const { data, error } = await supabase
-    .schema("chapter_reporting")
-    .rpc("contribution_overview", {
-      p_client_key: client_key,
-      p_start_ts: start.toISOString(),
-      p_end_ts: end.toISOString(),
-    });
-  if (error || !data) return null;
-  return data as Array<Record<string, unknown>>;
+function fetchContrib(client_key: string, start: Date, end: Date) {
+  return memoReportingRpc("contribution_overview", client_key, start, end);
 }
 
 function titleCase(s: string): string {

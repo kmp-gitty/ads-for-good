@@ -11,15 +11,10 @@
 //
 // Mirror of R2.1: surfaces channels that open + contribute but rarely close.
 
-import { createClient } from "@supabase/supabase-js";
+import { memoReportingRpc } from "../rpc-memo";
 import type { RuleEvaluator, RuleEvaluationResult } from "../types";
 import { chapterUrl } from "@/app/chapter/_lib/urls";
 
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  { auth: { persistSession: false } },
-);
 
 const LAST_TOUCH_CEIL = 0.10;
 const FIRST_TOUCH_FLOOR = 0.20;
@@ -122,16 +117,8 @@ export const R2_2: RuleEvaluator = async (ctx): Promise<RuleEvaluationResult | n
   };
 };
 
-async function callRpc(rpcName: string, clientKey: string, start: Date, end: Date) {
-  const { data, error } = await supabase
-    .schema("chapter_reporting")
-    .rpc(rpcName, {
-      p_client_key: clientKey,
-      p_start_ts: start.toISOString(),
-      p_end_ts: end.toISOString(),
-    });
-  if (error || !data) return null;
-  return data as Array<Record<string, unknown>>;
+function callRpc(rpcName: string, clientKey: string, start: Date, end: Date) {
+  return memoReportingRpc(rpcName, clientKey, start, end);
 }
 
 function sum(rows: Array<Record<string, unknown>>, key: string): number {
