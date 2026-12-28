@@ -22,6 +22,9 @@
 // client's papers gets chx=<visitor id>&chxf=<this paper> appended; the landing
 // paper's beacon records both IDs as the same reader.
 //
+// Also: whether the reader interacted with the page (pointer, touch, wheel,
+// key), stored as slide_pageviews.interacted.
+//
 // NO BACKTICKS OR DOLLAR-BRACE IN THE SCRIPT BODY: it lives in a template
 // literal. Check with: extract the body and run node --check.
 export const IMPRESSION_SCRIPT = String.raw`(function () {
@@ -111,6 +114,21 @@ export const IMPRESSION_SCRIPT = String.raw`(function () {
   // assistive tech) and middle-clicks. decorate() is a no-op once cpv is set.
   document.addEventListener("click", decorate, true);
   document.addEventListener("auxclick", decorate, true);
+
+  // ---- Interaction ----
+  // A person scrolls, touches, moves the pointer or types; a page loader
+  // usually does none of these. Only input-device events count (plain
+  // "scroll" also fires when a script scrolls the page), and only trusted
+  // ones. Feeds the newsletter "verified human" check.
+  var interacted = false;
+  function onInteract(ev) {
+    if (interacted || !ev || ev.isTrusted === false) return;
+    interacted = true;
+    dirty = true;
+  }
+  ["pointermove", "touchstart", "wheel", "keydown"].forEach(function (t) {
+    window.addEventListener(t, onInteract, { capture: true, passive: true });
+  });
 
   // ---- Slides ----
   var recs = {};          // key -> counters, sent to Chapter
@@ -251,7 +269,7 @@ export const IMPRESSION_SCRIPT = String.raw`(function () {
     return JSON.stringify({
       k: CFG.k, pv: pvId, pv_ts: pvTs, seq: ++seq, host: host,
       path: location.pathname, ls: lsGet(), xref: xref,
-      wd: navigator.webdriver === true, slides: list
+      wd: navigator.webdriver === true, ia: interacted, slides: list
     });
   }
   function flush(final) {

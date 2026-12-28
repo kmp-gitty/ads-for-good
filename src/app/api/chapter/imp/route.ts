@@ -128,19 +128,20 @@ export async function POST(req: NextRequest) {
       await tx`
         INSERT INTO chapter_publisher.slide_pageviews
           (client_key, pv_date, pv_id, first_ts, last_ts, seq, host, path, device,
-           country, region, city, identity_key, user_agent, bot, bot_reasons, slides)
+           country, region, city, identity_key, user_agent, bot, bot_reasons, slides, interacted)
         VALUES
           (${k}, ${pvDate}, ${pvId}, now(), now(), ${seq}, ${paper}, ${str(b.path, 500)}, ${device},
            ${geo.country ?? null}, ${geo.region ?? null}, ${city},
            ${identityKey}, ${(ua || "").slice(0, 400)}, ${bot}, ${reasons.length ? reasons : null},
-           ${tx.json(slides)}::jsonb)
+           ${tx.json(slides)}::jsonb, ${b.ia === true})
         ON CONFLICT (client_key, pv_date, pv_id) DO UPDATE SET
           seq = EXCLUDED.seq,
           last_ts = now(),
           slides = EXCLUDED.slides,
           identity_key = coalesce(slide_pageviews.identity_key, EXCLUDED.identity_key),
           bot = slide_pageviews.bot OR EXCLUDED.bot,
-          bot_reasons = coalesce(slide_pageviews.bot_reasons, EXCLUDED.bot_reasons)
+          bot_reasons = coalesce(slide_pageviews.bot_reasons, EXCLUDED.bot_reasons),
+          interacted = coalesce(slide_pageviews.interacted, false) OR EXCLUDED.interacted
         WHERE EXCLUDED.seq > slide_pageviews.seq
       `;
       for (const l of links) {
