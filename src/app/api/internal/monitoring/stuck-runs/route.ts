@@ -10,7 +10,26 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
+// Writes (closing dead rows) must go to the primary; reads stay on the replica.
+const primary = createClient(
+  process.env.SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
+);
+
 const STUCK_THRESHOLD_MINUTES = 60;
+
+// Auto-close. A row left 'running' past these ages cannot still be working, so
+// the monitor marks it 'error' itself instead of alerting every 15 minutes:
+//   - engine runs live inside one Vercel invocation (max 800s ≈ 13 min);
+//   - snapshot stages run as database statements, capped at 30 min by the
+//     postgres role's statement_timeout (60 min for run-snapshot.js).
+// Closing a row only changes its bookkeeping; the attribution chain reads its
+// watermark from 'ok' rows, so an 'error' row is skipped like a failed run.
+const ENGINE_CLOSE_AFTER_MINUTES = 30;
+const SNAPSHOT_CLOSE_AFTER_MINUTES = 120;
+// The cron runs every 15 min: a stuck row is reported the first time it is
+// seen (age in [threshold, threshold + 15)) and again when it is closed.
+const CRON_INTERVAL_MINUTES = 15;
 
 // Engine run-logs to watch beyond the snapshot chain. Each is a per-client
 // run-log with a `status`/`started_at` row that flips to 'running' at start and
@@ -34,9 +53,12 @@ export async function GET(req: NextRequest) {
   const unauthorized = unauthorizedIfNotCron(req);
   if (unauthorized) return unauthorized;
 
-  const cutoff = new Date(Date.now() - STUCK_THRESHOLD_MINUTES * 60_000).toISOString();
+  const cutoff = new Date(Date.now() - Math.min(STUCK_THRESHOLD_MINUTES, ENGINE_CLOSE_AFTER_MINUTES) * 60_000).toISOString();
   const lines: string[] = [];
   let stuckCount = 0;
+  let closedCount = 0;
+  const firstSighting = (age: number) =>
+    age >= STUCK_THRESHOLD_MINUTES && age < STUCK_THRESHOLD_MINUTES + CRON_INTERVAL_MINUTES;
 
   // ── snapshot chain (_snapshot_runs) ──
   const { data: snapData, error: snapErr } = await chapterSchemas
@@ -57,10 +79,30 @@ export async function GET(req: NextRequest) {
     "run_id" | "label" | "target_table" | "started_at" | "snapshot_ts_hi"
   >[];
   for (const r of snapStuck) {
-    stuckCount++;
-    lines.push(
-      `• *${r.label}* → \`${r.target_table}\` — running for ${ageMin(r.started_at)} min (run_id: \`${r.run_id}\`)`
-    );
+    const age = ageMin(r.started_at);
+    if (age >= SNAPSHOT_CLOSE_AFTER_MINUTES) {
+      const { error } = await chapterSchemas.reporting(primary)
+        .from("_snapshot_runs")
+        .update({
+          status: "error",
+          finished_at: new Date().toISOString(),
+          error_message: `auto-closed by stuck-runs monitor after ${age} min`,
+        })
+        .eq("run_id", r.run_id)
+        .eq("status", "running");
+      stuckCount++;
+      if (error) {
+        lines.push(`• ⚠️ *${r.label}* → \`${r.target_table}\` — ${age} min, auto-close FAILED: ${error.message}`);
+      } else {
+        closedCount++;
+        lines.push(`• *${r.label}* → \`${r.target_table}\` — ${age} min, auto-closed as error (run_id: \`${r.run_id}\`)`);
+      }
+    } else if (firstSighting(age)) {
+      stuckCount++;
+      lines.push(
+        `• *${r.label}* → \`${r.target_table}\` — running for ${age} min (run_id: \`${r.run_id}\`); auto-closes at ${SNAPSHOT_CLOSE_AFTER_MINUTES} min`
+      );
+    }
   }
 
   // ── engine run-logs (recommendations, …) ──
@@ -82,10 +124,24 @@ export async function GET(req: NextRequest) {
 
     const rows = (data ?? []) as { id: string; client_key: string; started_at: string }[];
     for (const r of rows) {
+      const age = ageMin(r.started_at);
+      const { error: closeErr } = await log
+        .schema(primary)
+        .from(log.table)
+        .update({
+          status: "error",
+          completed_at: new Date().toISOString(),
+          error_message: `auto-closed by stuck-runs monitor after ${age} min (function was killed mid-run)`,
+        })
+        .eq("id", r.id)
+        .eq("status", "running");
       stuckCount++;
-      lines.push(
-        `• *${log.label}* (${r.client_key}) — running for ${ageMin(r.started_at)} min (id: \`${r.id}\`)`
-      );
+      if (closeErr) {
+        lines.push(`• ⚠️ *${log.label}* (${r.client_key}) — ${age} min, auto-close FAILED: ${closeErr.message}`);
+      } else {
+        closedCount++;
+        lines.push(`• *${log.label}* (${r.client_key}) — ${age} min, auto-closed as error (id: \`${r.id}\`)`);
+      }
     }
   }
 
@@ -94,7 +150,7 @@ export async function GET(req: NextRequest) {
   }
 
   const text = [
-    `🚨 *Stuck runs detected* (${stuckCount} row${stuckCount === 1 ? "" : "s"} in \`status='running'\` > ${STUCK_THRESHOLD_MINUTES} min)`,
+    `🚨 *Stuck runs* (${stuckCount} row${stuckCount === 1 ? "" : "s"}${closedCount ? `, ${closedCount} auto-closed` : ""})`,
     "",
     ...lines,
     "",
@@ -111,5 +167,5 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  return NextResponse.json({ ok: true, stuck_count: stuckCount, alerted: true });
+  return NextResponse.json({ ok: true, stuck_count: stuckCount, closed_count: closedCount, alerted: true });
 }

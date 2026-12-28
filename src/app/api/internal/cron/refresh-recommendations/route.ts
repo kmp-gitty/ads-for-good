@@ -32,7 +32,23 @@ import { RULE_EVALUATORS } from "@/app/lib/recommendations/rules";
 import { renderRecommendationCard } from "@/app/lib/claude/render-card";
 import type { RuleEvaluationResult } from "@/app/lib/recommendations/types";
 
-export const maxDuration = 300;
+// 800 = Vercel Pro max. 300 was too tight: EOS alone now needs ~2-4 min and the
+// run was killed mid-client on Dec 21 and Dec 28 2026, leaving its run row
+// 'running' (stuck-run alerts) and skipping every client after it.
+export const maxDuration = 800;
+
+// Time limits, so the engine stops itself before Vercel kills it:
+//   RULE_TIMEOUT_MS   one rule evaluation (its SQL + Claude render + write).
+//                     A rule over this is abandoned and counted as timed out.
+//   RUN_DEADLINE_MS   the whole invocation. Rules not started by then are
+//                     skipped and the client's run is closed as 'error' with
+//                     the reason, instead of being left 'running'.
+// Rules that time out or are skipped never resolve their existing findings
+// (see markStaleAsResolved), so a slow week cannot wipe a client's cards.
+const RULE_TIMEOUT_MS = 90_000;
+const RUN_DEADLINE_MS = 720_000;
+// Clients run in parallel so one slow client cannot starve the rest.
+const CLIENT_CONCURRENCY = 4;
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
@@ -101,6 +117,7 @@ export async function GET(req: NextRequest) {
 
   const summaries: RunSummary[] = [];
   let topLevelError: string | null = null;
+  const deadline = Date.now() + RUN_DEADLINE_MS;
 
   try {
     // Active clients from client_secrets (the source-of-truth for "is this
@@ -122,9 +139,13 @@ export async function GET(req: NextRequest) {
     if (rulesErr) throw rulesErr;
     const ruleConfigs = (rules ?? []) as RuleConfig[];
 
-    for (const clientKey of clientKeys) {
-      summaries.push(await runForClient(clientKey, ruleConfigs));
-    }
+    const queue = [...clientKeys];
+    const worker = async () => {
+      for (let k = queue.shift(); k !== undefined; k = queue.shift()) {
+        summaries.push(await runForClient(k, ruleConfigs, deadline));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CLIENT_CONCURRENCY, queue.length) }, worker));
   } catch (err) {
     // Supabase errors are plain objects (not Error instances), so `String(err)`
     // gives "[object Object]". JSON-stringify when the err isn't an Error to
@@ -173,7 +194,11 @@ export async function GET(req: NextRequest) {
   });
 }
 
-async function runForClient(clientKey: string, ruleConfigs: RuleConfig[]): Promise<RunSummary> {
+async function runForClient(
+  clientKey: string,
+  ruleConfigs: RuleConfig[],
+  deadline: number,
+): Promise<RunSummary> {
   const windowEnd = new Date();
   const windowStart = new Date(windowEnd.getTime() - TRAILING_WINDOW_DAYS * 24 * 3600 * 1000);
 
@@ -202,6 +227,12 @@ async function runForClient(clientKey: string, ruleConfigs: RuleConfig[]): Promi
   let inserted = 0;
   let updated = 0;
   const surprises: SurpriseFinding[] = [];
+  // Rules that ran to completion (fired or not). Only these may resolve their
+  // stale findings: a rule that errored, timed out or was skipped by the
+  // deadline says nothing about whether its finding still holds.
+  const completedRuleIds: string[] = [];
+  const timedOut: string[] = [];
+  let notStarted = 0;
   // Timestamp captured once at run start — used as the "touched this run"
   // marker for the stale-findings sweep. Any active finding whose
   // last_observed_at < run_started_at didn't fire this run → resolved.
@@ -214,40 +245,29 @@ async function runForClient(clientKey: string, ruleConfigs: RuleConfig[]): Promi
         skipped++;
         continue;
       }
+      if (Date.now() + 5_000 > deadline) {
+        notStarted++;
+        skipped++;
+        continue;
+      }
       evaluated++;
+      const ruleBudget = Math.min(RULE_TIMEOUT_MS, deadline - Date.now());
       try {
-        const result = await evaluator({
-          client_key: clientKey,
-          data_window_start: windowStart,
-          data_window_end: windowEnd,
-        });
-        if (!result || !result.fired) continue;
-
-        // Compute severity bucket. Rule-declared takes precedence; coarse
-        // default handles unimplemented rules.
-        const bucket = result.dedup_bucket !== undefined && result.severity_ordinal !== undefined
-          ? { bucket: result.dedup_bucket, ordinal: result.severity_ordinal }
-          : defaultBucket(result.data);
-
-        // Render card text via Claude.
-        const rendered = await renderRecommendationCard(
-          ruleCfg.phrasing_template,
-          { action: result.action_override ?? ruleCfg.action_template.action },
-          result.data,
+        const outcome = await withTimeout(
+          evaluateRule(ruleCfg, evaluator),
+          ruleBudget,
         );
+        if (outcome === TIMED_OUT) {
+          timedOut.push(ruleCfg.rule_id);
+          skipped++;
+          console.warn(`[refresh-recommendations] rule ${ruleCfg.rule_id} timed out for ${clientKey} after ${Math.round(ruleBudget / 1000)}s`);
+          continue;
+        }
+        completedRuleIds.push(ruleCfg.rule_id);
+        if (!outcome) continue;
+        const { result, rendered, writeResult } = outcome;
         if (rendered.render_method === "claude") apiCalls++;
         else fallbacks++;
-
-        const writeResult = await writeFindingRow({
-          clientKey,
-          ruleCfg,
-          result,
-          bucket,
-          rendered,
-          runStartedAt,
-          windowStart,
-          windowEnd,
-        });
         if (writeResult.action === "inserted") inserted++;
         else updated++;
         fired++;
@@ -274,15 +294,59 @@ async function runForClient(clientKey: string, ruleConfigs: RuleConfig[]): Promi
       }
     }
 
+    async function evaluateRule(ruleCfg: RuleConfig, evaluator: (typeof RULE_EVALUATORS)[string]) {
+        const result = await evaluator({
+          client_key: clientKey,
+          data_window_start: windowStart,
+          data_window_end: windowEnd,
+        });
+        if (!result || !result.fired) return null;
+
+        // Compute severity bucket. Rule-declared takes precedence; coarse
+        // default handles unimplemented rules.
+        const bucket = result.dedup_bucket !== undefined && result.severity_ordinal !== undefined
+          ? { bucket: result.dedup_bucket, ordinal: result.severity_ordinal }
+          : defaultBucket(result.data);
+
+        // Render card text via Claude.
+        const rendered = await renderRecommendationCard(
+          ruleCfg.phrasing_template,
+          { action: result.action_override ?? ruleCfg.action_template.action },
+          result.data,
+        );
+
+        const writeResult = await writeFindingRow({
+          clientKey,
+          ruleCfg,
+          result,
+          bucket,
+          rendered,
+          runStartedAt,
+          windowStart,
+          windowEnd,
+        });
+        return { result, rendered, writeResult };
+    }
+
     // Resolve stale findings — active findings whose last_observed_at is
-    // older than this run's start didn't fire this run → resolved.
-    await markStaleAsResolved(clientKey, runStartedAt);
+    // older than this run's start didn't fire this run → resolved. Limited to
+    // rules that ran to completion this run.
+    await markStaleAsResolved(clientKey, runStartedAt, completedRuleIds);
+
+    const incomplete = timedOut.length > 0 || notStarted > 0;
+    const incompleteMsg = incomplete
+      ? [
+          timedOut.length ? `timed out: ${timedOut.join(", ")}` : "",
+          notStarted ? `${notStarted} rule(s) not started (run deadline)` : "",
+        ].filter(Boolean).join("; ")
+      : null;
 
     await supabase
       .schema("chapter_recommendations")
       .from("runs")
       .update({
-        status: "ok",
+        status: incomplete ? "error" : "ok",
+        error_message: incompleteMsg,
         completed_at: new Date().toISOString(),
         rules_evaluated: evaluated,
         rules_fired: fired,
@@ -295,10 +359,11 @@ async function runForClient(clientKey: string, ruleConfigs: RuleConfig[]): Promi
     console.log(`[refresh-recommendations] ${clientKey}: ${fired} fired (${inserted} inserted, ${updated} updated)`);
 
     return {
-      client_key: clientKey, ok: true,
+      client_key: clientKey, ok: !incomplete,
       rules_evaluated: evaluated, rules_fired: fired, rules_skipped: skipped,
       api_calls: apiCalls, fallback_renders: fallbacks,
       surprises,
+      ...(incompleteMsg ? { error: incompleteMsg } : {}),
     };
   } catch (err) {
     const errMsg = err instanceof Error
@@ -532,10 +597,16 @@ function defaultBucket(data: Record<string, unknown>): Bucket {
   return { bucket: { primary_key: primaryKey, band: "q4-100-plus" }, ordinal: 4 };
 }
 
-async function markStaleAsResolved(clientKey: string, runStartedAt: Date): Promise<void> {
+async function markStaleAsResolved(
+  clientKey: string,
+  runStartedAt: Date,
+  completedRuleIds: string[],
+): Promise<void> {
   // Any active finding whose last_observed_at is older than this run's start
   // wasn't touched by this run → the rule stopped firing for that (rule, subject).
-  // Transition to state='resolved'.
+  // Transition to state='resolved'. Only for rules that ran to completion: a
+  // rule that errored or timed out must not resolve its findings.
+  if (completedRuleIds.length === 0) return;
   const { error } = await supabase
     .schema("chapter_recommendations")
     .from("findings")
@@ -543,7 +614,8 @@ async function markStaleAsResolved(clientKey: string, runStartedAt: Date): Promi
     .eq("client_key", clientKey)
     .neq("state", "resolved")
     .is("dismissed_at", null)
-    .lt("last_observed_at", runStartedAt.toISOString());
+    .lt("last_observed_at", runStartedAt.toISOString())
+    .in("rule_id", completedRuleIds);
 
   if (error) {
     console.warn(`[refresh-recommendations] markStaleAsResolved failed for ${clientKey}:`, error);
@@ -571,6 +643,19 @@ function buildSurpriseDigest(surprises: SurpriseFinding[]): string {
 
 function truncate(s: string, n: number): string {
   return s.length <= n ? s : s.slice(0, n - 1) + "…";
+}
+
+const TIMED_OUT = Symbol("timed_out");
+
+// Resolves to TIMED_OUT if `p` hasn't settled within `ms`. The abandoned work
+// keeps running in the background until the function exits; its database
+// queries are capped by the server's own statement timeouts.
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const t = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), Math.max(0, ms));
+  });
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 
 // JSON.stringify with a tolerant fallback for circular refs or BigInts.
