@@ -128,7 +128,19 @@ export async function GET(req: NextRequest) {
       .select("client_key")
       .is("revoked_at", null);
     if (clientsErr) throw clientsErr;
-    const clientKeys = Array.from(new Set((clients ?? []).map((r) => r.client_key as string)));
+    // Only clients that have the full Chapter dashboard ('chapter' in
+    // tools_enabled): that is the only place Recommendations are shown.
+    // Tools-only clients (ACJ: Chapter Links; self-serve trials) are skipped.
+    // A client gets Recommendations again as soon as 'chapter' is added.
+    const { data: dashClients, error: dashErr } = await supabase
+      .schema("chapter_config")
+      .from("clients")
+      .select("client_key")
+      .contains("tools_enabled", ["chapter"]);
+    if (dashErr) throw dashErr;
+    const withDashboard = new Set((dashClients ?? []).map((r) => r.client_key as string));
+    const clientKeys = Array.from(new Set((clients ?? []).map((r) => r.client_key as string)))
+      .filter((k) => withDashboard.has(k));
 
     // Rule config — fetched once, reused across all clients in this run.
     const { data: rules, error: rulesErr } = await supabase
