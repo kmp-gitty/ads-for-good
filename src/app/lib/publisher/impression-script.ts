@@ -107,6 +107,10 @@ export const IMPRESSION_SCRIPT = String.raw`(function () {
   document.addEventListener("mousedown", decorate, true);
   document.addEventListener("touchstart", decorate, { capture: true, passive: true });
   document.addEventListener("keydown", function (ev) { if (ev.key === "Enter") decorate(ev); }, true);
+  // Backstops: a click that skipped the events above (synthetic clicks, some
+  // assistive tech) and middle-clicks. decorate() is a no-op once cpv is set.
+  document.addEventListener("click", decorate, true);
+  document.addEventListener("auxclick", decorate, true);
 
   // ---- Slides ----
   var recs = {};          // key -> counters, sent to Chapter
