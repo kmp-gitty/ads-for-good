@@ -16,7 +16,9 @@ import { unauthorizedIfNotCron } from "@/app/lib/monitoring/auth";
 // on the next run.
 //
 // Schedule: 05:15 UTC, a quiet slot after the snapshot crons.
-export const maxDuration = 300;
+// 800 (Pro max): ACJ alone measured 221-225 s on Dec 28 2026 and clients run
+// one after another, so 300 s had almost no headroom as ACJ's clicks grow.
+export const maxDuration = 800;
 
 type Result =
   | { client_key: string; ok: true; ms: number; counts: Record<string, number> }
